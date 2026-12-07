@@ -79,34 +79,46 @@ if [ "$home_network" = yes ]; then
     conf="ROUTER=$router
 ROUTER_MAC=$router_mac
 T3_LAN=yes"
-    # A fixed address on the Wi-Fi service: keep it only at home.
-    iface=$(networksetup -listallhardwareports | awk '/^Hardware Port: Wi-Fi$/ {getline; print $2}')
-    service=$(networksetup -listnetworkserviceorder |
-        awk -v dev="$iface" '/^\([0-9*]+\) / {sub(/^\([0-9*]+\) /, ""); name=$0}
-                             index($0, "Device: " dev ")") {print name; exit}')
-    info=$( [ -n "$service" ] && networksetup -getinfo "$service" || true)
-    case "$(printf '%s\n' "$info" | head -1)" in
-        Manual*)
-            home_ip=$(printf '%s\n' "$info" | sed -n 's/^IP address: //p' | head -1)
-            conf="$conf
-SERVICE=\"$service\"
-IFACE=$iface
-HOME_IP=$home_ip" ;;
-    esac
+    # Fixed addresses on Ethernet and Wi-Fi services: keep them only at home.
+    home_ifaces=
+    for hwport in Ethernet Wi-Fi; do
+        iface=$(networksetup -listallhardwareports | awk -v p="Hardware Port: $hwport" '$0 == p {getline; print $2; exit}')
+        [ -n "$iface" ] || continue
+        service=$(networksetup -listnetworkserviceorder |
+            awk -v dev="$iface" '/^\([0-9*]+\) / {sub(/^\([0-9*]+\) /, ""); name=$0}
+                                 index($0, "Device: " dev ")") {print name; exit}')
+        info=$( [ -n "$service" ] && networksetup -getinfo "$service" || true)
+        case "$(printf '%s\n' "$info" | head -1)" in
+            Manual*)
+                home_ip=$(printf '%s\n' "$info" | sed -n 's/^IP address: //p' | head -1)
+                if [ -n "$home_ip" ]; then
+                    line="$service|$iface|$home_ip"
+                    home_ifaces="${home_ifaces:+$home_ifaces
+}$line"
+                fi ;;
+        esac
+    done
+    if [ -n "$home_ifaces" ]; then
+        conf="$conf
+HOME_INTERFACES=\"$home_ifaces\""
+    fi
     printf '%s\n' "$conf" | sudo tee /usr/local/etc/home-network.conf >/dev/null
     sudo install -o root -g wheel -m 755 "$here/home-network" /usr/local/libexec/home-network
+    printf '%s\n' '#!/bin/sh' '# LaunchDaemon local.home-network: named for Login Items.' 'exec /bin/bash /usr/local/libexec/home-network "$@"' |
+        sudo tee /usr/local/libexec/home-network-daemon >/dev/null
+    sudo chmod 755 /usr/local/libexec/home-network-daemon
     install_job system local.home-network '<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key><string>local.home-network</string>
-  <key>ProgramArguments</key><array><string>/bin/bash</string><string>/usr/local/libexec/home-network</string><string>--watch</string></array>
+  <key>ProgramArguments</key><array><string>/usr/local/libexec/home-network-daemon</string><string>--watch</string></array>
   <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
 </dict>
 </plist>' /Library/LaunchDaemons/local.home-network.plist root
     echo "Home network: router $router ($router_mac); T3 reachable on the LAN only at home$(
-        [ -n "${home_ip:-}" ] && echo "; Wi-Fi $service ($iface) fixed at $home_ip only at home")."
+        [ -n "${home_ifaces:-}" ] && printf '; fixed at home: %s' "$(printf '%s' "$home_ifaces" | tr '\n' ' ')")."
 fi
 
 for job in "gui/$uid/local.t3code-keepalive" system/com.tailscale.tailscaled system/local.home-network; do

@@ -18,17 +18,20 @@
 #                       Tailscale addresses everywhere, and away from home only loopback
 #                       passes. Some public networks hand out 100.64.0.0/10 addresses
 #                       themselves.
-#   SERVICE=Wi-Fi IFACE=en0 HOME_IP=192.168.1.50
-#                       A fixed Wi-Fi address only at home, DHCP elsewhere: macOS applies
-#                       a service's address on every network, so a laptop with a fixed
-#                       home address would be offline anywhere else.
+#   HOME_INTERFACES="Ethernet|en0|192.168.1.198
+#   Wi-Fi|en4|192.168.1.199"
+#                       Fixed addresses kept only at home, DHCP elsewhere (newline-separated
+#                       service|iface|home_ip entries). Legacy single-interface keys
+#                       (SERVICE, IFACE, HOME_IP) remain supported when HOME_INTERFACES is unset.
+#                       macOS applies a service's address on every network, so a laptop with a
+#                       fixed home address would collide or go offline on other networks.
 
 conf=/usr/local/etc/home-network.conf
 [ -r "$conf" ] || exit 0
 # shellcheck source=/dev/null
 . "$conf"
-GRACE=30                               # seconds away before the Wi-Fi switches to DHCP
-MISS=/var/run/home-network.miss
+GRACE=30                               # seconds away before a fixed interface switches to DHCP
+MISS_PREFIX=/var/run/home-network.miss
 ANCHOR=com.apple/local.t3code-lan      # evaluated by macOS's default `anchor "com.apple/*"`
 TAILNET_ANCHOR=com.apple/local.t3code-tailnet
 TAILNETS="{ 100.64.0.0/10, fd7a:115c:a1e0::/48 }"
@@ -36,11 +39,99 @@ PORTS=3773:3799                        # T3 starts at 3773 and moves up when it 
 
 log() { logger -t home-network "$*"; }
 
+norm_mac() {
+    printf '%s\n' "$1" | tr 'A-F' 'a-f' | sed -E 's/(^|:)0([0-9a-f])/\1\2/g'
+}
+
+WANT_MAC=$(norm_mac "${ROUTER_MAC:-}")
+
+# True when $1 is active and directly attached to the home router (live probe + direct-link
+# route + interface-scoped ARP). Stale ARP entries or NATted routers never pass.
+iface_is_home() {
+    ifc=$1
+    [ -n "$ifc" ] && [ -n "$WANT_MAC" ] || return 1
+    ifconfig "$ifc" 2>/dev/null | grep -q 'status: active' || return 1
+    ping -c 1 -t 1 -b "$ifc" "$ROUTER" >/dev/null 2>&1 || return 1
+    rinfo=$(route -n get -ifscope "$ifc" "$ROUTER" 2>/dev/null) || return 1
+    printf '%s\n' "$rinfo" | grep -Eq "interface:[[:space:]]*$ifc([[:space:]]|$)" || return 1
+    printf '%s\n' "$rinfo" | grep -q 'flags:.*GATEWAY' && return 1
+    mac=$(arp -n -i "$ifc" "$ROUTER" 2>/dev/null | awk '$3 == "at" {print $4; exit}')
+    [ -n "$mac" ] && [ "$(norm_mac "$mac")" = "$WANT_MAC" ]
+}
+
+configured_interfaces() {
+    if [ -n "${HOME_INTERFACES:-}" ]; then
+        printf '%s\n' "$HOME_INTERFACES"
+    elif [ -n "${SERVICE:-}" ] && [ -n "${IFACE:-}" ] && [ -n "${HOME_IP:-}" ]; then
+        printf '%s|%s|%s\n' "$SERVICE" "$IFACE" "$HOME_IP"
+    fi
+}
+
+has_miss() {
+    for f in "$MISS_PREFIX".*; do
+        [ -f "$f" ] && return 0
+    done
+    return 1
+}
+
+reconcile_interface() {
+    svc=$1; ifc=$2; home_ip=$3
+    miss="${MISS_PREFIX}.${ifc}"
+    if ! ifconfig "$ifc" 2>/dev/null | grep -q 'status: active'; then
+        rm -f "$miss"
+        return 1
+    fi
+    info=$(networksetup -getinfo "$svc" 2>/dev/null) || return 1
+    mode=$(printf '%s\n' "$info" | head -1)
+    cur_ip=$(printf '%s\n' "$info" | sed -n 's/^IP address: //p' | head -1)
+    if iface_is_home "$ifc"; then
+        rm -f "$miss"
+        case "$mode" in
+            Manual*)
+                if [ "$cur_ip" != "$home_ip" ]; then
+                    networksetup -setmanualwithdhcprouter "$svc" "$home_ip" &&
+                        log "home: $svc ($ifc) fixed at $home_ip"
+                fi
+                ;;
+            *)
+                networksetup -setmanualwithdhcprouter "$svc" "$home_ip" &&
+                    log "home: $svc ($ifc) fixed at $home_ip"
+                ;;
+        esac
+        return 0
+    fi
+    case "$mode" in
+        Manual*)
+            now=$(date +%s)
+            [ -f "$miss" ] || echo "$now" > "$miss"
+            if [ $((now - $(cat "$miss"))) -ge "$GRACE" ]; then
+                networksetup -setdhcp "$svc" && log "away: $svc ($ifc) on DHCP"
+                rm -f "$miss"
+            fi
+            ;;
+        *) rm -f "$miss" ;;
+    esac
+    return 1
+}
+
 evaluate() {
-# Home: the router answers now, and with its known MAC address.
-ping -c 1 -t 1 "$ROUTER" >/dev/null 2>&1 &&
-    arp -an | awk -v r="($ROUTER)" '$2 == r && $3 == "at" {print $4}' | grep -qx "$ROUTER_MAC" &&
-    home=yes || home=no
+rm -f "$MISS_PREFIX"
+home=no
+def_iface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}')
+if [ -n "$def_iface" ] && iface_is_home "$def_iface"; then
+    home=yes
+fi
+
+# Reconcile every configured home-fixed interface (Ethernet, Wi-Fi, ...).
+# If any active configured interface is directly on the home router, we are home.
+while IFS='|' read -r svc ifc home_ip; do
+    [ -n "$svc" ] && [ -n "$ifc" ] && [ -n "$home_ip" ] || continue
+    if reconcile_interface "$svc" "$ifc" "$home_ip"; then
+        home=yes
+    fi
+done <<EOF
+$(configured_interfaces)
+EOF
 
 if [ "${T3_LAN:-no}" = yes ]; then
     pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || pfctl -E >/dev/null 2>&1
@@ -66,40 +157,6 @@ if [ "${TAILNET:-yes}" = no ] && ! pfctl -a "$TAILNET_ANCHOR" -s rules 2>/dev/nu
         echo "block return out quick proto tcp from any to $TAILNETS port $PORTS"
     } | pfctl -a "$TAILNET_ANCHOR" -f - >/dev/null 2>&1 && log "T3 Code closed to Tailscale"
 fi
-
-[ -n "${HOME_IP:-}" ] || return 0
-ifconfig "$IFACE" 2>/dev/null | grep -q 'status: active' || { rm -f "$MISS"; return 0; }
-mode=$(networksetup -getinfo "$SERVICE" | head -1)
-mac=
-# Require a live, directly attached gateway on this interface. A cached ARP entry
-# can survive a Wi-Fi move; reaching the old router through NAT is not that LAN.
-if ping -c 1 -t 1 -b "$IFACE" "$ROUTER" >/dev/null 2>&1; then
-    wifi_route=$(route -n get -ifscope "$IFACE" "$ROUTER" 2>/dev/null) || wifi_route=
-    if printf '%s\n' "$wifi_route" | grep -Eq "interface:[[:space:]]*$IFACE([[:space:]]|$)" &&
-       ! printf '%s\n' "$wifi_route" | grep -q 'flags:.*GATEWAY'; then
-        mac=$(arp -n -i "$IFACE" "$ROUTER" 2>/dev/null | awk '$3 == "at" {print $4}')
-    fi
-fi
-if [ "$mac" = "$ROUTER_MAC" ]; then
-    rm -f "$MISS"
-    case "$mode" in
-        Manual*) ;;
-        *) networksetup -setmanualwithdhcprouter "$SERVICE" "$HOME_IP" &&
-               log "home: Wi-Fi fixed at $HOME_IP" ;;
-    esac
-    return 0
-fi
-case "$mode" in
-    Manual*)
-        now=$(date +%s)
-        [ -f "$MISS" ] || echo "$now" > "$MISS"
-        if [ $((now - $(cat "$MISS"))) -ge "$GRACE" ]; then
-            networksetup -setdhcp "$SERVICE" && log "away: Wi-Fi on DHCP"
-            rm -f "$MISS"
-        fi
-        ;;
-    *) rm -f "$MISS" ;;
-esac
 }
 
 if [ "${1:-}" = --watch ]; then
@@ -109,7 +166,7 @@ if [ "${1:-}" = --watch ]; then
     notifyutil -w com.apple.system.config.network_change 2>/dev/null | {
         evaluate </dev/null
         while :; do
-            if [ -f "$MISS" ]; then wait=10; else wait=300; fi
+            if has_miss; then wait=10; else wait=300; fi
             read -r -t "$wait" _; status=$?
             [ "$status" -eq 0 ] || [ "$status" -gt 128 ] || exit 1
             while read -r -t 2 _; do :; done
