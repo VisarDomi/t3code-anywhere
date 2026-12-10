@@ -9,9 +9,11 @@ Supported layouts: the single server bundle of 0.1.7-nightly.20261101.4016
 (`apps/server/dist/binCli-*.mjs`), the code-split bundle of
 0.1.8-nightly.20261109.4399 (`apps/server/dist/runtimeLayer-*.mjs`), and
 0.1.11-nightly.20261119.4928, whose Codex adapter moved to its own chunk
-(`apps/server/dist/server-*.mjs`) and whose retry exhaustion gained conditions. The
-patched modules are the one server chunk that defines the restart continuation and
-the one that starts a Codex turn (the same chunk before 20261119).
+(`apps/server/dist/server-*.mjs`) and whose retry exhaustion gained conditions, and
+0.1.16-nightly.20261210.6004, whose server chunks are minified (mangled local names,
+template-literal strings; same chunks, same code). The patched modules are the one
+server chunk that defines the restart continuation and the one that starts a Codex
+turn (the same chunk before 20261119).
 
 A build this helper refuses is ported automatically: the refusal starts one T3 thread
 on this machine (`t3 thread start`) that ports the helper in its source checkout,
@@ -44,7 +46,9 @@ PATCH_LEVEL = 5
 MARKER = "// t3code-anywhere power recovery v2"
 SESSION_MARKER = "// t3code-anywhere paired sessions v1"
 HERE = Path(__file__).resolve().parent
-RESTART_MODULE_ANCHOR = 'fn("RestartContinuation.continueRestartedRun")'
+RESTART_MODULE_ANCHORS = ('fn("RestartContinuation.continueRestartedRun")',
+                          # 0.1.16-nightly.20261210.6004: minified.
+                          "(`RestartContinuation.continueRestartedRun`)(function*(")
 SESSION_MODULE_ANCHOR = 'fn("SessionStore.verify")'
 CODEX_MARKER = "// t3code-anywhere power recovery: restart continuations say continue"
 CONTINUE_INPUT = '[{ type: "text", text: "continue" }]'
@@ -60,6 +64,15 @@ CODEX_TURN_STARTS = (
      "yield* startNativeTurn(turnInput, !continuation ? yield* toCodexInput(turnInput) : "
      "turnInput.restartContinuationOfRunId !== void 0 ? " + CONTINUE_INPUT + " : []);"),
 )
+# 0.1.16-nightly.20261210.6004 (minified): the same turn start as 20261119, with mangled names:
+# startTurn:e=>{let t=e.restartContinuationOfRunId!==void 0||e.resume===!0,...yield*dn(e,t?[]:yield*Dt(e))
+# The turn input and continuation names are tied to the one startTurn they belong to.
+MINIFIED_CODEX_TURN_START = re.compile(
+    r"(startTurn:(?P<input>[\w$]+)=>\{let (?P<cont>[\w$]+)=(?P=input)\.restartContinuationOfRunId!==void 0"
+    r"\|\|(?P=input)\.resume===!0,(?:(?!startTurn:).){0,4000}?)"
+    r"yield\*(?P<start>[\w$]+)\((?P=input),(?P=cont)\?\[\]:yield\*(?P<convert>[\w$]+)\((?P=input)\)\)", re.S)
+MINIFIED_RESTART_ANCHOR = re.compile(
+    r"const ([\w$]+)=([\w$]+)\(`RestartContinuation\.continueRestartedRun`\)\(function\*\(([\w$]+)\)\{")
 PAIRED_SESSION_HELPER = (
     SESSION_MARKER + "\n"
     "// Pairing mode: a device paired now keeps its session until it is revoked.\n"
@@ -77,7 +90,8 @@ def replace_one(source, old, new):
 
 
 def starts_codex_turns(source):
-    return CODEX_MARKER in source or any(old in source for old, _ in CODEX_TURN_STARTS)
+    return (CODEX_MARKER in source or any(old in source for old, _ in CODEX_TURN_STARTS)
+            or MINIFIED_CODEX_TURN_START.search(source) is not None)
 
 
 def patch_codex(source):
@@ -87,16 +101,31 @@ def patch_codex(source):
     for old, new in CODEX_TURN_STARTS:
         if source.count(old) == 1:
             source = source.replace(old, new, 1)
-            # The marker goes first, after a shebang (the 20261119 chunk is the server's entry).
-            shebang, rest = (source.split("\n", 1) if source.startswith("#!") else ("", source))
-            return (shebang + "\n" if shebang else "") + CODEX_MARKER + "\n" + rest
-    raise ValueError("unsupported bundle: expected one Codex turn start for restart continuations, found 0")
+            break
+    else:
+        minified = list(MINIFIED_CODEX_TURN_START.finditer(source))
+        if len(minified) != 1:
+            raise ValueError("unsupported bundle: expected one Codex turn start for restart continuations, "
+                             f"found {len(minified)}")
+        source = MINIFIED_CODEX_TURN_START.sub(
+            lambda m: (f"{m[1]}yield*{m['start']}({m['input']},{m['cont']}?"
+                       f"({m['input']}.restartContinuationOfRunId!==void 0?{CONTINUE_INPUT}:[])"
+                       f":yield*{m['convert']}({m['input']}))"),
+            source, count=1)
+    # The marker goes first, after a shebang (the 20261119 chunk is the server's entry).
+    shebang, rest = (source.split("\n", 1) if source.startswith("#!") else ("", source))
+    return (shebang + "\n" if shebang else "") + CODEX_MARKER + "\n" + rest
 
 
-def patch_bundle(source, helper):
-    """The restart-continuation chunk; also its Codex turn start where the two share a chunk."""
+def patch_bundle(source, helper, try_promise=None):
+    """The restart-continuation chunk; also its Codex turn start where the two share a chunk.
+
+    A minified chunk needs `try_promise`, its local name for Effect.tryPromise
+    (`resolve_try_promise`)."""
     if MARKER in source:
         return source
+    if MINIFIED_RESTART_ANCHOR.search(source):
+        return patch_minified_bundle(source, helper, try_promise)
     if starts_codex_turns(source):
         source = patch_codex(source)
     source = replace_one(source, f"const CONTINUE_PROMPT = {json.dumps(OLD_CONTINUE_PROMPT)};",
@@ -139,6 +168,73 @@ def patch_bundle(source, helper):
     return source
 
 
+def patch_minified_bundle(source, helper, try_promise):
+    """0.1.16-nightly.20261210.6004: the same four edits as patch_bundle, in minified code."""
+    if not try_promise or not re.fullmatch(r"[\w$]+", try_promise) or f"{try_promise}({{try:" not in source:
+        raise ValueError("unsupported bundle: missing Effect.tryPromise import")
+    source = replace_one(source, f"=`{OLD_CONTINUE_PROMPT}`", "=`continue`")
+    anchors = list(MINIFIED_RESTART_ANCHOR.finditer(source))
+    if len(anchors) != 1:
+        raise ValueError(f"unsupported bundle: expected one restart continuation, found {len(anchors)}")
+    anchor = anchors[0]
+    source = (source[:anchor.start()] + "\n" + MARKER + "\n" + helper + "\n" + anchor[0]
+              + f"yield*{try_promise}({{try:t3RecoveryWaitForInternet,catch:(t3Cause)=>t3Cause}});"
+              + source[anchor.end():])
+    # tapError(() => willRetry ? void_ : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }))
+    retry_tap = re.compile(r"([\w$]+)\(\(\)=>([\w$]+)\?([\w$]+):([\w$]+)\.recoverDelegatedTask\("
+                           r"([\w$]+)\.threadId,\{sourceRunId:([\w$]+)\}\)\)")
+    matches = retry_tap.findall(source)
+    if len(matches) != 1:
+        raise ValueError(f"unsupported bundle: expected one delegated-task recovery tapError, found {len(matches)}")
+    tap, will_retry, void, threads, effect, run = matches[0]
+    source = retry_tap.sub(
+        lambda _: (f'{tap}((t3Cause)=>{will_retry}||t3RecoveryWaiting("provider-runtime.continue",t3Cause)'
+                   f'?{void}:{threads}.recoverDelegatedTask({effect}.threadId,{{sourceRunId:{run}}}))'),
+        source, count=1)
+    # The worker's retry names the failed effect and its error; its exhaustion check is the one
+    # attempt-count comparison on that effect that fails it with the same error.
+    retry = re.compile(r"error:([\w$]+),delayMs:(Math\.min\(3e4,100\*2\*\*Math\.max\(0,([\w$]+)"
+                       r"\.attemptCount-1\)\))")
+    matches = retry.findall(source)
+    if len(matches) != 1:
+        raise ValueError(f"unsupported bundle: expected one effect retry delay, found {len(matches)}")
+    error, backoff, effect = matches[0]
+    waiting = f"t3RecoveryWaiting({effect}.request.type,{error})"
+    exhausted = re.compile(rf"({re.escape(effect)}\.attemptCount>=[\w$]+&&)(\(!ownsStartingRun\([^?]*\?"
+                           rf"yield\*[\w$]+\.fail\(\{{[^{{}}]*error:{re.escape(error)}\}})")
+    if len(exhausted.findall(source)) != 1:
+        raise ValueError("unsupported bundle: expected one effect retry exhaustion check")
+    source = exhausted.sub(lambda m: f"{m[1]}!{waiting}&&{m[2]}", source, count=1)
+    source = retry.sub(lambda _: f"error:{error},delayMs:{waiting}?3e4:{backoff}", source, count=1)
+    return source
+
+
+def resolve_try_promise(source, read_chunk):
+    """A minified chunk's local name for Effect.tryPromise.
+
+    Effect's namespace object maps `tryPromise:()=>L` in the chunk that defines it, that chunk
+    exports `L as E`, and this chunk imports `E as N`. `read_chunk(relative)` returns a sibling
+    chunk's text, or None."""
+    found = []
+    for imported, chunk in re.findall(r'import\{([^}]*)\}from"\./([^"/]+\.mjs)"', source):
+        text = read_chunk(chunk)
+        if text is None or "tryPromise:()=>" not in text:
+            continue
+        local = re.findall(r"[{,]tryPromise:\(\)=>([\w$]+)[,}]", text)
+        exports = re.findall(r"export\{([^}]*)\}", text)
+        if len(local) != 1 or len(exports) != 1:
+            continue
+        exported = [name.split(" as ")[-1].strip() for name in exports[0].split(",")
+                    if name.split(" as ")[0].strip() == local[0]]
+        for name in imported.split(","):
+            parts = [part.strip() for part in name.split(" as ")]
+            if parts[0] in exported:
+                found.append(parts[-1])
+    if len(found) != 1:
+        raise ValueError(f"unsupported bundle: expected one Effect.tryPromise import, found {len(found)}")
+    return found[0]
+
+
 def patch_sessions(source):
     """Pairing mode: a pairing link issues a 100-year session instead of 30 days."""
     if SESSION_MARKER in source:
@@ -168,12 +264,14 @@ def pairing_mode(state):
     return True
 
 
-def find_module(archive, header, base, anchor, what):
+def find_module(archive, header, base, anchors, what):
+    anchors = (anchors,) if isinstance(anchors, str) else anchors
     found = []
     for name, entry in entries(header):
         if (name.startswith("apps/server/dist/") and name.endswith(".mjs") and "offset" in entry
                 and not entry.get("unpacked")):
-            if anchor.encode() in read_member(archive, header, base, name):
+            member = read_member(archive, header, base, name)
+            if any(anchor.encode() in member for anchor in anchors):
                 found.append(name)
     if len(found) != 1:
         raise ValueError(f"unsupported AppImage: expected one server module with {what}, found {len(found)}")
@@ -182,7 +280,7 @@ def find_module(archive, header, base, anchor, what):
 
 def restart_module(archive, header, base):
     """Return the one server module that owns the restart continuation."""
-    return find_module(archive, header, base, RESTART_MODULE_ANCHOR, "the restart continuation")
+    return find_module(archive, header, base, RESTART_MODULE_ANCHORS, "the restart continuation")
 
 
 def codex_module(archive, header, base, restart):
@@ -363,7 +461,19 @@ def build(app, state, identity, record, record_path, failed_path, found, pairing
             patched_by_module = dict(originals_by_module)
             if codex != name and CODEX_MARKER in originals_by_module[codex]:
                 raise ValueError("already repaired AppImage without matching installation record")
-            patched_by_module[name] = patch_bundle(patched_by_module[name], helper)
+            try_promise = None
+            if MINIFIED_RESTART_ANCHOR.search(originals_by_module[name]):
+                folder = name.rsplit("/", 1)[0]
+                members = dict(entries(header))
+
+                def read_chunk(chunk):
+                    path = f"{folder}/{chunk}"
+                    entry = members.get(path)
+                    if entry is None or "offset" not in entry or entry.get("unpacked"):
+                        return None
+                    return read_member(archive, header, base, path).decode()
+                try_promise = resolve_try_promise(originals_by_module[name], read_chunk)
+            patched_by_module[name] = patch_bundle(patched_by_module[name], helper, try_promise)
             if patched_by_module[name] == originals_by_module[name]:
                 raise ValueError("already repaired AppImage without matching installation record")
             if codex != name:

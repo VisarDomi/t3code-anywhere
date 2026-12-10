@@ -90,12 +90,16 @@ arbitrary failures in a running turn. The automatic continuation input is `conti
 
 This is a local AppImage repair, verified against
 `0.1.7-nightly.20261101.4016` (single `binCli-*.mjs` server bundle),
-`0.1.8-nightly.20261109.4399` (code-split; the code is in `runtimeLayer-*.mjs`) and
-`0.1.11-nightly.20261119.4928` (the Codex adapter in its own `server-*.mjs`),
-rather than an upstream release. The helper patches the one server module that
+`0.1.8-nightly.20261109.4399` (code-split; the code is in `runtimeLayer-*.mjs`),
+`0.1.11-nightly.20261119.4928` (the Codex adapter in its own `server-*.mjs`) and
+`0.1.16-nightly.20261210.6004` (the same chunks, minified: mangled local names, so the
+edits are matched by structure and Effect's `tryPromise` is found through its namespace
+export), rather than an upstream release. The helper patches the one server module that
 defines the restart continuation and the one that starts Codex turns (the same module
 before 20261119). All changed bundle anchors must match exactly;
-otherwise the helper leaves the app untouched and records the refusal. The original AppImage, hashes and installation record are in
+otherwise the helper leaves the app untouched and records the refusal. Pairing mode's
+session edit is not ported to 20261210 (that code changed, not only its names), so with
+pairing mode on that build is refused. The original AppImage, hashes and installation record are in
 `~/.local/share/t3code-power-recovery/`. ASAR file offsets and SHA-256 integrity
 metadata are rebuilt, and the replacement app is verified before an atomic swap.
 An already running app keeps its old mounted inode until its next normal launch.

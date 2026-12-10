@@ -73,6 +73,35 @@ RESTART_CHUNK_FIXTURE = (OBJECT_RUN_FIXTURE[:ADAPTER_START] + OBJECT_RUN_FIXTURE
     "effect.attemptCount >= maxAttempts ? yield* outbox.fail({});",
     "effect.attemptCount >= maxAttempts && (!ownsStartingRun(effect.request.type) || cannotSettleRun(exit$1.cause)) ? yield* outbox.fail({});")
 
+# 0.1.16-nightly.20261210.6004 minified the server chunks: the same two chunks and the same code,
+# with mangled local names and template-literal strings. Effect.tryPromise is reached through
+# Effect's namespace object in the Schema chunk (tryPromise:()=>S_, exported as $l).
+MINIFIED_RESTART_FIXTURE = (
+    '#!/usr/bin/env node\n\nimport{$l as zs,ep as ep,K as K,j as j,z as z,Za as Za}from"./Schema-lsFpc1Wd.mjs";'
+    'import{q as Rd}from"./src-BlEshHwn.mjs";\n'
+    "const RFe=zs({try:async()=>1,catch:e=>e}),UQ=`" + repair.OLD_CONTINUE_PROMPT + "`;"
+    "function restartContinuationNote(e){return e}"
+    "const zFe=z(`RestartContinuation.continueRestartedRun`)(function*(e){let t=yield*(yield*Za).getSettings;"
+    "let d=void 0,u={settled:!1},f=d===void 0?UQ:u.settled?d:`${d}\\n\\n${UQ}`;return f},"
+    "(e,t)=>e.pipe(D(W(function*(){yield*(yield*ThreadManagementService).recoverDelegatedTask(t.threadId,"
+    "{sourceRunId:t.sourceRunId})}))));\n"
+    "const HFe={execute:z(`OrchestrationEffectExecutorV2.execute`)(function(p,m){let h=m?.willRetry??!1;"
+    "switch(p.request.type){case`provider-runtime.continue`:{let e=p.request.sourceRunId;"
+    "return zFe({threadId:p.threadId,sourceRunId:e}).pipe(ep(()=>h?K:l.recoverDelegatedTask(p.threadId,"
+    "{sourceRunId:e})),j(e=>e))}}})};\n"
+    "const a=z(function*(){let f=zc(d.cause),p=!1;return(p?yield*t.succeed({}):s.attemptCount>=i&&"
+    "(!ownsStartingRun(s.request)||cannotSettleRun(d.cause))?yield*t.fail({effectId:s.id,workerId:r,error:f})"
+    ":yield*t.retry({effectId:s.id,workerId:r,error:f,delayMs:Math.min(3e4,100*2**Math.max(0,s.attemptCount-1))}))});\n")
+MINIFIED_CODEX_FIXTURE = (
+    '#!/usr/bin/env node\nimport{a as z,b as j}from"./Schema-lsFpc1Wd.mjs";\n'
+    "const gn={resumeTurn:e=>gn.startTurn(mc(e)),startTurn:e=>{let t=e.restartContinuationOfRunId!==void 0||"
+    "e.resume===!0,n=t?null:Q6(e.message);if(n!==null)return pn(e,n);"
+    "let r=e.providerThread?.nativeThreadRef?.nativeId;return z(function*(){if(!t&&r!=null){let{goal:e}={goal:null};"
+    "void e}yield*dn(e,t?[]:yield*Dt(e))}).pipe(j(t=>t))},steerTurn:()=>{}};\n")
+MINIFIED_SCHEMA_FIXTURE = ("const ks=1,S_=ks,B_=2;var Effect={};n(Effect,{try:()=>B_,tryPromise:()=>S_,tx:()=>tx});"
+                           "export{B_ as eu,S_ as $l,Q as z};\n")
+MINIFIED_CHUNKS = {"Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE, "src-BlEshHwn.mjs": "export{q};\n"}
+
 # The session code of 0.1.8-nightly.20261109.4433 (apps/server/dist/relayTracing-*.mjs),
 # with unrelated module code omitted.
 SESSION_FIXTURE = '''import { nf as days, of as hours } from "./Schema-D6xl61Zp.mjs";
@@ -170,6 +199,86 @@ assert.equal(received[0].text, 'normal user input');
                       patched)
         self.assertIn("yield* tryPromise({ try: t3RecoveryWaitForInternet", patched)
         self.assertIn('const CONTINUE_PROMPT = "continue";', patched)
+
+    def test_minified_codex_chunk_of_20261210_says_continue_only_for_restart_continuations(self):
+        self.assertTrue(repair.starts_codex_turns(MINIFIED_CODEX_FIXTURE))
+        self.assertFalse(repair.starts_codex_turns(MINIFIED_RESTART_FIXTURE))
+        patched = repair.patch_codex(MINIFIED_CODEX_FIXTURE)
+        self.assertEqual(repair.patch_codex(patched), patched)
+        self.assertTrue(patched.startswith("#!/usr/bin/env node\n" + repair.CODEX_MARKER + "\n"))
+        for source, repaired in ((MINIFIED_CODEX_FIXTURE, False), (patched, True)):
+            block = source[source.index("const gn="):]
+            script = '''
+import assert from 'node:assert/strict';
+function z(f) { return { pipe() { return f(); } }; }
+function j(f) { return f; }
+function Q6() { return null; }
+const mc = (e) => ({...e, resume: true});
+function* Dt(input) { return [{type:'text', text:input.message.text}]; }
+let received;
+function* dn(input, items) { received = items; }
+''' + block + '''
+gn.startTurn({restartContinuationOfRunId:'cut-run', message:{text:'x'}}).next();
+const restart = received;
+gn.resumeTurn({message:{text:'x'}}).next();
+assert.deepEqual(received, []);
+gn.startTurn({message:{text:'normal user input'}}).next();
+assert.equal(received[0].text, 'normal user input');
+'''
+            script += ("assert.deepEqual(restart, [{type:'text', text:'continue'}]);" if repaired
+                       else "assert.deepEqual(restart, []);")
+            node(script)
+        for changed in (MINIFIED_CODEX_FIXTURE.replace("t?[]:", "t?[x]:"),
+                        MINIFIED_CODEX_FIXTURE.replace("yield*dn(e,t?", "yield*dn(n,t?")):
+            self.assertFalse(repair.starts_codex_turns(changed))
+            with self.assertRaisesRegex(ValueError, "Codex turn start"):
+                repair.patch_codex(changed)
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            repair.patch_codex(MINIFIED_CODEX_FIXTURE + MINIFIED_CODEX_FIXTURE)
+
+    def test_minified_restart_chunk_of_20261210_receives_the_same_semantic_patch(self):
+        try_promise = repair.resolve_try_promise(MINIFIED_RESTART_FIXTURE, MINIFIED_CHUNKS.get)
+        self.assertEqual(try_promise, "zs")
+        patched = repair.patch_bundle(MINIFIED_RESTART_FIXTURE, HELPER, try_promise)
+        self.assertEqual(repair.patch_bundle(patched, HELPER, try_promise), patched)
+        self.assertEqual(patched.count(repair.MARKER), 1)
+        self.assertIn("UQ=`continue`;", patched)
+        self.assertNotIn(repair.OLD_CONTINUE_PROMPT, patched)
+        self.assertIn("\n" + repair.MARKER + "\n" + HELPER + "\nconst zFe=z(`RestartContinuation.continueRestartedRun`)"
+                      "(function*(e){yield*zs({try:t3RecoveryWaitForInternet,catch:(t3Cause)=>t3Cause});let t=", patched)
+        self.assertIn('ep((t3Cause)=>h||t3RecoveryWaiting("provider-runtime.continue",t3Cause)?K:'
+                      "l.recoverDelegatedTask(p.threadId,{sourceRunId:e}))", patched)
+        # The continuation's own success step is not the retry's tapError and stays as it is.
+        self.assertIn("recoverDelegatedTask(t.threadId,{sourceRunId:t.sourceRunId})", patched)
+        self.assertIn("s.attemptCount>=i&&!t3RecoveryWaiting(s.request.type,f)&&(!ownsStartingRun(s.request)", patched)
+        self.assertIn("error:f,delayMs:t3RecoveryWaiting(s.request.type,f)?3e4:"
+                      "Math.min(3e4,100*2**Math.max(0,s.attemptCount-1))", patched)
+        with tempfile.TemporaryDirectory() as directory:
+            for name, source in (("before.mjs", MINIFIED_RESTART_FIXTURE), ("after.mjs", patched)):
+                path = Path(directory) / name
+                path.write_text(source)
+                subprocess.run(["node", "--check", str(path)], check=True, capture_output=True)
+        for changed in (MINIFIED_RESTART_FIXTURE.replace("ep(()=>h?K:", "ep(()=>h?other:K?K:"),
+                        MINIFIED_RESTART_FIXTURE.replace("UQ=`Continue", "UQ=`Go on"),
+                        MINIFIED_RESTART_FIXTURE.replace("error:f,delayMs", "error:g,delayMs"),
+                        MINIFIED_RESTART_FIXTURE.replace("s.attemptCount>=i&&", "s.attemptCount>i&&"),
+                        MINIFIED_RESTART_FIXTURE + MINIFIED_RESTART_FIXTURE):
+            with self.assertRaises(ValueError):
+                repair.patch_bundle(changed, HELPER, try_promise)
+        for missing in (None, "zz", "a b"):
+            with self.assertRaisesRegex(ValueError, "tryPromise"):
+                repair.patch_bundle(MINIFIED_RESTART_FIXTURE, HELPER, missing)
+
+    def test_minified_try_promise_is_resolved_through_effects_namespace_or_refused(self):
+        self.assertEqual(repair.resolve_try_promise(MINIFIED_RESTART_FIXTURE, MINIFIED_CHUNKS.get), "zs")
+        for chunks in ({},
+                       {"Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE.replace("S_ as $l", "S_ as $m")},
+                       {"Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE.replace("tryPromise:()=>S_", "tryPromise:()=>T_")},
+                       # Two chunks that would both supply it are ambiguous.
+                       {"Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE,
+                        "src-BlEshHwn.mjs": "n(E,{tryPromise:()=>q});export{q};\n"}):
+            with self.assertRaisesRegex(ValueError, "Effect.tryPromise"):
+                repair.resolve_try_promise(MINIFIED_RESTART_FIXTURE, chunks.get)
 
     def test_both_layouts_receive_the_same_semantic_patch(self):
         for version, fixture in LAYOUTS.items():
@@ -323,9 +432,14 @@ assert.equal(calls, 2);
         }
         layouts["codex-chunk"] = {"apps/server/dist/runtimeLayer-D.mjs": RESTART_CHUNK_FIXTURE.encode(),
                                   "apps/server/dist/server-E.mjs": CODEX_CHUNK_FIXTURE.encode()}
+        layouts["minified"] = {"apps/server/dist/runtimeLayer-F.mjs": MINIFIED_RESTART_FIXTURE.encode(),
+                               "apps/server/dist/server-G.mjs": MINIFIED_CODEX_FIXTURE.encode(),
+                               "apps/server/dist/Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE.encode()}
         expected = {"single": "apps/server/dist/binCli-A.mjs", "split": "apps/server/dist/runtimeLayer-C.mjs",
-                    "codex-chunk": "apps/server/dist/runtimeLayer-D.mjs"}
-        codex = dict(expected, **{"codex-chunk": "apps/server/dist/server-E.mjs"})
+                    "codex-chunk": "apps/server/dist/runtimeLayer-D.mjs",
+                    "minified": "apps/server/dist/runtimeLayer-F.mjs"}
+        codex = dict(expected, **{"codex-chunk": "apps/server/dist/server-E.mjs",
+                                  "minified": "apps/server/dist/server-G.mjs"})
         for layout, files in layouts.items():
             with tempfile.TemporaryDirectory() as directory:
                 found = archive(directory, files)
