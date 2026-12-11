@@ -11,7 +11,8 @@ Supported layouts: the single server bundle of 0.1.7-nightly.20261101.4016
 0.1.11-nightly.20261119.4928, whose Codex adapter moved to its own chunk
 (`apps/server/dist/server-*.mjs`) and whose retry exhaustion gained conditions, and
 0.1.16-nightly.20261210.6004, whose server chunks are minified (mangled local names,
-template-literal strings; same chunks, same code). The patched modules are the one
+template-literal strings; same chunks, same code), and 0.1.16-nightly.20261211.6068, whose
+Codex turn start takes one more argument (the goal-loaded flag). The patched modules are the one
 server chunk that defines the restart continuation and the one that starts a Codex
 turn (the same chunk before 20261119).
 
@@ -67,10 +68,15 @@ CODEX_TURN_STARTS = (
 # 0.1.16-nightly.20261210.6004 (minified): the same turn start as 20261119, with mangled names:
 # startTurn:e=>{let t=e.restartContinuationOfRunId!==void 0||e.resume===!0,...yield*dn(e,t?[]:yield*Dt(e))
 # The turn input and continuation names are tied to the one startTurn they belong to.
+# 0.1.16-nightly.20261211.6068 passes one more argument, whether the thread's goal was loaded
+# (yield*pn(e,t?[]:yield*kt(e),n)); with an active goal upstream replaces the input by the goal's
+# context, otherwise a restart continuation still reaches turn/start with no input. Trailing
+# arguments are kept as they are.
 MINIFIED_CODEX_TURN_START = re.compile(
     r"(startTurn:(?P<input>[\w$]+)=>\{let (?P<cont>[\w$]+)=(?P=input)\.restartContinuationOfRunId!==void 0"
     r"\|\|(?P=input)\.resume===!0,(?:(?!startTurn:).){0,4000}?)"
-    r"yield\*(?P<start>[\w$]+)\((?P=input),(?P=cont)\?\[\]:yield\*(?P<convert>[\w$]+)\((?P=input)\)\)", re.S)
+    r"yield\*(?P<start>[\w$]+)\((?P=input),(?P=cont)\?\[\]:yield\*(?P<convert>[\w$]+)\((?P=input)\)"
+    r"(?P<rest>(?:,[\w$]+)*)\)", re.S)
 MINIFIED_RESTART_ANCHOR = re.compile(
     r"const ([\w$]+)=([\w$]+)\(`RestartContinuation\.continueRestartedRun`\)\(function\*\(([\w$]+)\)\{")
 PAIRED_SESSION_HELPER = (
@@ -110,7 +116,7 @@ def patch_codex(source):
         source = MINIFIED_CODEX_TURN_START.sub(
             lambda m: (f"{m[1]}yield*{m['start']}({m['input']},{m['cont']}?"
                        f"({m['input']}.restartContinuationOfRunId!==void 0?{CONTINUE_INPUT}:[])"
-                       f":yield*{m['convert']}({m['input']}))"),
+                       f":yield*{m['convert']}({m['input']}){m['rest']})"),
             source, count=1)
     # The marker goes first, after a shebang (the 20261119 chunk is the server's entry).
     shebang, rest = (source.split("\n", 1) if source.startswith("#!") else ("", source))

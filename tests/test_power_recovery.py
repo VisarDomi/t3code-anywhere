@@ -98,6 +98,13 @@ MINIFIED_CODEX_FIXTURE = (
     "e.resume===!0,n=t?null:Q6(e.message);if(n!==null)return pn(e,n);"
     "let r=e.providerThread?.nativeThreadRef?.nativeId;return z(function*(){if(!t&&r!=null){let{goal:e}={goal:null};"
     "void e}yield*dn(e,t?[]:yield*Dt(e))}).pipe(j(t=>t))},steerTurn:()=>{}};\n")
+# 0.1.16-nightly.20261211.6068 loads the thread's goal first and passes whether it did as a third
+# argument; with an active goal the turn start replaces the input by the goal's context.
+GOAL_ARG_CODEX_FIXTURE = MINIFIED_CODEX_FIXTURE.replace(
+    "return z(function*(){if(", "return z(function*(){let l=r!=null&&(yield*Ln(e,r));if(").replace(
+    "yield*dn(e,t?[]:yield*Dt(e))}", "yield*dn(e,t?[]:yield*Dt(e),l)}")
+MINIFIED_CODEX_FIXTURES = {"0.1.16-nightly.20261210.6004": MINIFIED_CODEX_FIXTURE,
+                           "0.1.16-nightly.20261211.6068": GOAL_ARG_CODEX_FIXTURE}
 MINIFIED_SCHEMA_FIXTURE = ("const ks=1,S_=ks,B_=2;var Effect={};n(Effect,{try:()=>B_,tryPromise:()=>S_,tx:()=>tx});"
                            "export{B_ as eu,S_ as $l,Q as z};\n")
 MINIFIED_CHUNKS = {"Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE, "src-BlEshHwn.mjs": "export{q};\n"}
@@ -200,13 +207,20 @@ assert.equal(received[0].text, 'normal user input');
         self.assertIn("yield* tryPromise({ try: t3RecoveryWaitForInternet", patched)
         self.assertIn('const CONTINUE_PROMPT = "continue";', patched)
 
-    def test_minified_codex_chunk_of_20261210_says_continue_only_for_restart_continuations(self):
-        self.assertTrue(repair.starts_codex_turns(MINIFIED_CODEX_FIXTURE))
+    def test_minified_codex_chunks_say_continue_only_for_restart_continuations(self):
+        for version, fixture in MINIFIED_CODEX_FIXTURES.items():
+            with self.subTest(version):
+                self.check_minified_codex_chunk(fixture)
+
+    def check_minified_codex_chunk(self, fixture):
+        self.assertTrue(repair.starts_codex_turns(fixture))
         self.assertFalse(repair.starts_codex_turns(MINIFIED_RESTART_FIXTURE))
-        patched = repair.patch_codex(MINIFIED_CODEX_FIXTURE)
+        patched = repair.patch_codex(fixture)
         self.assertEqual(repair.patch_codex(patched), patched)
         self.assertTrue(patched.startswith("#!/usr/bin/env node\n" + repair.CODEX_MARKER + "\n"))
-        for source, repaired in ((MINIFIED_CODEX_FIXTURE, False), (patched, True)):
+        if "Ln(" in fixture:  # the goal-loaded argument stays where it was
+            self.assertIn(":yield*Dt(e),l)}", patched)
+        for source, repaired in ((fixture, False), (patched, True)):
             block = source[source.index("const gn="):]
             script = '''
 import assert from 'node:assert/strict';
@@ -215,26 +229,28 @@ function j(f) { return f; }
 function Q6() { return null; }
 const mc = (e) => ({...e, resume: true});
 function* Dt(input) { return [{type:'text', text:input.message.text}]; }
-let received;
-function* dn(input, items) { received = items; }
+let received, goalLoaded;
+function* Ln() { return true; }
+function* dn(input, items, loaded) { received = items; goalLoaded = loaded; }
 ''' + block + '''
 gn.startTurn({restartContinuationOfRunId:'cut-run', message:{text:'x'}}).next();
 const restart = received;
 gn.resumeTurn({message:{text:'x'}}).next();
 assert.deepEqual(received, []);
-gn.startTurn({message:{text:'normal user input'}}).next();
+gn.startTurn({message:{text:'normal user input'}, providerThread:{nativeThreadRef:{nativeId:'n1'}}}).next();
 assert.equal(received[0].text, 'normal user input');
-'''
+''' + ("assert.equal(goalLoaded, undefined);" if "Ln(" not in fixture else
+       "assert.equal(goalLoaded, true);")
             script += ("assert.deepEqual(restart, [{type:'text', text:'continue'}]);" if repaired
                        else "assert.deepEqual(restart, []);")
             node(script)
-        for changed in (MINIFIED_CODEX_FIXTURE.replace("t?[]:", "t?[x]:"),
-                        MINIFIED_CODEX_FIXTURE.replace("yield*dn(e,t?", "yield*dn(n,t?")):
+        for changed in (fixture.replace("t?[]:", "t?[x]:"),
+                        fixture.replace("yield*dn(e,t?", "yield*dn(n,t?")):
             self.assertFalse(repair.starts_codex_turns(changed))
             with self.assertRaisesRegex(ValueError, "Codex turn start"):
                 repair.patch_codex(changed)
         with self.assertRaisesRegex(ValueError, "found 2"):
-            repair.patch_codex(MINIFIED_CODEX_FIXTURE + MINIFIED_CODEX_FIXTURE)
+            repair.patch_codex(fixture + fixture)
 
     def test_minified_restart_chunk_of_20261210_receives_the_same_semantic_patch(self):
         try_promise = repair.resolve_try_promise(MINIFIED_RESTART_FIXTURE, MINIFIED_CHUNKS.get)
@@ -435,11 +451,16 @@ assert.equal(calls, 2);
         layouts["minified"] = {"apps/server/dist/runtimeLayer-F.mjs": MINIFIED_RESTART_FIXTURE.encode(),
                                "apps/server/dist/server-G.mjs": MINIFIED_CODEX_FIXTURE.encode(),
                                "apps/server/dist/Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE.encode()}
+        layouts["minified-goal"] = {"apps/server/dist/runtimeLayer-H.mjs": MINIFIED_RESTART_FIXTURE.encode(),
+                                    "apps/server/dist/server-I.mjs": GOAL_ARG_CODEX_FIXTURE.encode(),
+                                    "apps/server/dist/Schema-lsFpc1Wd.mjs": MINIFIED_SCHEMA_FIXTURE.encode()}
         expected = {"single": "apps/server/dist/binCli-A.mjs", "split": "apps/server/dist/runtimeLayer-C.mjs",
                     "codex-chunk": "apps/server/dist/runtimeLayer-D.mjs",
-                    "minified": "apps/server/dist/runtimeLayer-F.mjs"}
+                    "minified": "apps/server/dist/runtimeLayer-F.mjs",
+                    "minified-goal": "apps/server/dist/runtimeLayer-H.mjs"}
         codex = dict(expected, **{"codex-chunk": "apps/server/dist/server-E.mjs",
-                                  "minified": "apps/server/dist/server-G.mjs"})
+                                  "minified": "apps/server/dist/server-G.mjs",
+                                  "minified-goal": "apps/server/dist/server-I.mjs"})
         for layout, files in layouts.items():
             with tempfile.TemporaryDirectory() as directory:
                 found = archive(directory, files)
